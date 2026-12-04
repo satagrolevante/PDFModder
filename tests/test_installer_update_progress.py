@@ -19,6 +19,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -65,14 +66,32 @@ class InstallerProgressHarness {
         Check(finalMessage.Contains("9 de 9") && finalMessage.Contains("MiB") && finalMessage.Contains("SHA-256"),
             "Final measured-byte and verified-file details missing");
     }
-    static void HashWrittenBytes(string path, string expected) {
+    static void VerifyWhileExclusivelyOpen(string source, string destination, string expected) {
         long count = 0; int chunks = 0;
         Action<int> measured = delegate(int bytes) { Check(bytes > 0, "Empty byte callback"); count += bytes; chunks++; };
-        MethodInfo method = typeof(Installer).GetMethod("Hash", Static, null,
-            new[] { typeof(string), typeof(Action<int>) }, null);
-        string actual = (string)method.Invoke(null, new object[] { path, measured });
-        Check(actual == expected && count == new FileInfo(path).Length && chunks > 1,
-            "Disk hash or byte telemetry changed");
+        MethodInfo verify = typeof(Installer).GetMethod("VerifyWrittenFile", Static);
+        byte[] data = File.ReadAllBytes(source);
+        var file = new ExpectedFile { Hash = expected, Relative = "Desinstalar.exe", Size = data.Length };
+        using (var staged = new FileStream(destination, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None)) {
+            staged.Write(data, 0, data.Length);
+            try {
+                using (File.OpenRead(destination)) { }
+                throw new Exception("Test did not enforce exclusive access on Windows");
+            } catch (IOException ex) {
+                Check(unchecked((uint)ex.HResult) == 0x80070020, "Expected a Windows sharing violation");
+            }
+            verify.Invoke(null, new object[] { staged, file, measured });
+            Check(count == data.Length && chunks > 1, "The staged bytes were not verified");
+            staged.Position = 0;
+            staged.WriteByte((byte)(data[0] ^ 1));
+            try {
+                verify.Invoke(null, new object[] { staged, file, null });
+                throw new Exception("Altered bytes passed verification");
+            } catch (TargetInvocationException ex) {
+                Check(ex.InnerException is IOException && ex.InnerException.Message.Contains("SHA-256"),
+                    "Wrong failure for altered staged bytes");
+            }
+        }
     }
     static void CheckFileAccessRetry(string path, string expected) {
         int waits = 0;
@@ -82,10 +101,11 @@ class InstallerProgressHarness {
                 waits++;
                 locked.Dispose();
             }, 200);
-            MethodInfo hash = typeof(Installer).GetMethod("Hash", Static, null,
-                new[] { typeof(string), typeof(Action<int>), typeof(FileAccessRetry) }, null);
-            string digest = (string)hash.Invoke(null, new object[] { path, null, retry });
-            Check(digest == expected && waits == 1, "Released file was not checked after the wait");
+            using (var opened = retry.Run<FileStream>("abrir el archivo para comprobarlo", path, () => File.OpenRead(path)))
+            using (var algorithm = SHA256.Create()) {
+                string digest = BitConverter.ToString(algorithm.ComputeHash(opened)).Replace("-", "").ToLowerInvariant();
+                Check(digest == expected && waits == 1, "Released file was not checked after the wait");
+            }
         }
         int attempts = 0;
         using (var locked = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None)) {
@@ -219,7 +239,7 @@ class InstallerProgressHarness {
         try {
             if (args[0] == "options") OptionsContract();
             else if (args[0] == "extract") ExtractPayload(args[1]);
-            else if (args[0] == "hash") HashWrittenBytes(args[1], args[2]);
+            else if (args[0] == "verify-open-file") VerifyWhileExclusivelyOpen(args[1], args[2], args[3]);
             else if (args[0] == "retry-file") CheckFileAccessRetry(args[1], args[2]);
             else if (args[0] == "render") { Application.EnableVisualStyles(); RenderProgress(); }
             else if (args[0] == "complete") { Application.EnableVisualStyles(); CompletionWindow(true); }
@@ -300,8 +320,15 @@ def test_copy_and_disk_sha256_report_actual_bytes_below_final_completion(install
     _, payload = installer_harness
     for name, content in payload.items():
         assert (destination / name).read_bytes() == content
-    data = payload['PDFModder.exe']
-    run_harness(installer_harness, 'hash', destination / 'PDFModder.exe', hashlib.sha256(data).hexdigest())
+
+
+def test_verification_reads_the_staged_file_even_when_a_second_open_is_denied(installer_harness, tmp_path):
+    source = tmp_path / 'payload.bin'
+    staged = tmp_path / 'Desinstalar.exe'
+    data = bytes(range(256)) * 4096
+    source.write_bytes(data)
+    run_harness(installer_harness, 'verify-open-file', source, staged, hashlib.sha256(data).hexdigest())
+    assert staged.read_bytes() == bytes([data[0] ^ 1]) + data[1:]
 
 
 def test_locked_uninstaller_is_retried_and_then_verified(installer_harness, tmp_path):

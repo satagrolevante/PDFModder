@@ -8,6 +8,7 @@ using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -292,19 +293,13 @@ namespace PdfModderInstallation
 
         static string Hash(string path)
         {
-            return Hash(path, null);
+            using (var stream = File.OpenRead(path))
+                return Hash(stream, null);
         }
 
-        static string Hash(string path, Action<int> counted)
-        {
-            return Hash(path, counted, null);
-        }
-
-        static string Hash(string path, Action<int> counted, FileAccessRetry access)
+        static string Hash(Stream stream, Action<int> counted)
         {
             using (var algorithm = SHA256.Create())
-            using (var stream = access == null ? File.OpenRead(path) :
-                access.Run<FileStream>("abrir el archivo para comprobarlo", path, () => File.OpenRead(path)))
             {
                 if (counted == null)
                     return BitConverter.ToString(algorithm.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
@@ -317,6 +312,16 @@ namespace PdfModderInstallation
                 algorithm.TransformFinalBlock(buffer, 0, 0);
                 return BitConverter.ToString(algorithm.Hash).Replace("-", "").ToLowerInvariant();
             }
+        }
+
+        static void VerifyWrittenFile(FileStream file, ExpectedFile expected, Action<int> counted)
+        {
+            // Flush and read the actual staged bytes through the handle we own.
+            // Reopening by name would allow another process to lock it between writing and verification.
+            file.Flush(true);
+            file.Position = 0;
+            if (!Hash(file, counted).Equals(expected.Hash, StringComparison.Ordinal))
+                throw new IOException("La comprobación SHA-256 ha fallado: " + expected.Relative + ". No se ha instalado el paquete.");
         }
 
         static void WriteFileManifest(string staging)
@@ -1084,7 +1089,9 @@ namespace PdfModderInstallation
                 if (resource == null) throw new IOException("Falta el contenido del instalador.");
                 using (var zip = new ZipArchive(resource, ZipArchiveMode.Read, false))
                 {
-                    foreach (ZipArchiveEntry entry in zip.Entries)
+                    // Give other processes time to finish inspecting the uninstaller while the rest is extracted.
+                    foreach (ZipArchiveEntry entry in zip.Entries.OrderBy(entry =>
+                        !entry.FullName.Equals("PDFModder/Desinstalar.exe", StringComparison.OrdinalIgnoreCase)))
                     {
                         ExpectedFile file;
                         if (!expected.TryGetValue(entry.FullName, out file) || !seen.Add(entry.FullName) || entry.Length != file.Size)
@@ -1095,7 +1102,7 @@ namespace PdfModderInstallation
                         System.IO.Directory.CreateDirectory(Path.GetDirectoryName(destination));
                         using (Stream input = entry.Open())
                         using (var output = access.Run<FileStream>("crear el archivo", destination,
-                            () => new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None)))
+                            () => new FileStream(destination, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None)))
                         {
                             byte[] buffer = new byte[131072]; int read; long count = 0;
                             while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
@@ -1106,10 +1113,8 @@ namespace PdfModderInstallation
                                 copiedBytes += read; reportBytes(false);
                             }
                             if (count != file.Size) throw new IOException("Archivo incompleto: " + entry.FullName);
-                            output.Flush(true);
+                            VerifyWrittenFile(output, file, delegate(int bytes) { verifiedBytes += bytes; reportBytes(false); });
                         }
-                        if (!Hash(destination, delegate(int read) { verifiedBytes += read; reportBytes(false); }, access).Equals(file.Hash, StringComparison.Ordinal))
-                            throw new IOException("La comprobación SHA-256 ha fallado: " + file.Relative + ". No se ha instalado el paquete.");
                         result.files++;
                         reportBytes(false);
                     }
@@ -1231,8 +1236,10 @@ namespace PdfModderInstallation
                 }
                 try
                 {
-                    access.Run("activar la instalación comprobada", staging, delegate {
+                    var activation = new FileAccessRetry(progress, 30000);
+                    activation.Run("activar la instalación comprobada", staging, delegate {
                         NoLinks(staging);
+                        NoLinks(target);
                         System.IO.Directory.Move(staging, target);
                     });
                     staging = null;
