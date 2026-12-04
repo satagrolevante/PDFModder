@@ -8,6 +8,7 @@ documentos existentes.
 from datetime import datetime, timezone
 import hashlib
 import json
+import msvcrt
 import os
 from pathlib import Path
 import subprocess
@@ -89,10 +90,38 @@ def main(suites=None):
               'installer_sha256': hashlib.sha256(INSTALLER.read_bytes()).hexdigest()}
     report_path = base / 'resultado.json'
     try:
-        result = run([INSTALLER, '--silent', '--dir', target, '--no-shortcut', '--no-launch', '--report', install_report], base)
+        previous = base / 'Version anterior bloqueada'
+        previous.mkdir()
+        old_uninstaller = previous / 'Desinstalar.exe'
+        old_bytes = b'Desinstalador de prueba que Windows mantiene bloqueado'
+        old_uninstaller.write_bytes(old_bytes)
+        old_document = previous / 'documento-personal.pdf'
+        old_document.write_bytes(b'%PDF-1.4\nDocumento de la version anterior\n%%EOF\n')
+        (previous / '.pdfmodder-installation.json').write_text(json.dumps({
+            'application_id': 'PDFModder.Windows.PerUser', 'version': '0.9.0',
+        }), encoding='utf-8')
+        (previous / '.pdfmodder-files.tsv').write_text(
+            f'{hashlib.sha256(old_bytes).hexdigest()}\t{len(old_bytes)}\tDesinstalar.exe\n', encoding='utf-8')
+        old_snapshot = {path.name: path.read_bytes() for path in previous.iterdir()}
+        with old_uninstaller.open('r+b') as locked:
+            msvcrt.locking(locked.fileno(), msvcrt.LK_NBLCK, len(old_bytes))
+            try:
+                try:
+                    old_uninstaller.read_bytes()
+                except OSError:
+                    pass
+                else:
+                    raise AssertionError('La prueba no pudo bloquear el desinstalador anterior.')
+                result = run([INSTALLER, '--silent', '--update', '--previous-dir', previous, '--dir', target,
+                              '--no-shortcut', '--no-launch', '--report', install_report], base)
+            finally:
+                msvcrt.locking(locked.fileno(), msvcrt.LK_UNLCK, len(old_bytes))
         assert result.returncode == 0, (result.returncode, result.stderr)
         installed = json.loads(install_report.read_text(encoding='utf-8-sig'))
-        assert installed['ok'] and not installed['warnings'], installed
+        assert installed['ok'] and not installed['previous_removed'], installed
+        assert len(installed['warnings']) == 1 and str(previous) in installed['warnings'][0], installed
+        assert {path.name: path.read_bytes() for path in previous.iterdir()} == old_snapshot
+        report['tests'].append({'name': 'actualiza_aunque_el_desinstalador_anterior_este_bloqueado', 'passed': True})
         assert (target / 'PDFModder.exe').is_file() and (target / 'Desinstalar.exe').is_file()
         assert (target / 'PDFModderShellActions.exe').is_file()
         for path, (label, clsid) in shell_verbs.items():

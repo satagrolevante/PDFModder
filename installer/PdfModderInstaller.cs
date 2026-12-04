@@ -370,11 +370,17 @@ namespace PdfModderInstallation
             return StableVersion(value, out version) && StableVersion(Version, out current) && version < current;
         }
 
-        static PreviousInstallation Previous(string requested, string target)
+        static string IndependentPreviousPath(string requested, string target)
         {
             string directory = Absolute(requested), destination = Absolute(target);
             if (SameLocation(directory, destination) || Inside(directory, destination) || Inside(destination, directory))
                 throw new IOException("La nueva instalación debe estar en una carpeta independiente de la anterior.");
+            return directory;
+        }
+
+        static PreviousInstallation Previous(string requested, string target)
+        {
+            string directory = IndependentPreviousPath(requested, target);
             CheckTree(directory);
             string marker = Path.Combine(directory, Marker), manifest = Path.Combine(directory, FileManifest);
             if (!File.Exists(marker) || new FileInfo(marker).Length > 32768 || !File.Exists(manifest) || new FileInfo(manifest).Length > 67108864)
@@ -407,14 +413,21 @@ namespace PdfModderInstallation
             return new PreviousInstallation { Directory = directory, Version = savedVersion as string, UninstallerHash = expectedHash };
         }
 
-        internal static List<PreviousInstallation> DiscoverPreviousInstallations(string target, string explicitPrevious)
+        internal static List<PreviousInstallation> DiscoverPreviousInstallations(
+            string target, string explicitPrevious, Result result)
         {
             var found = new List<PreviousInstallation>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (!String.IsNullOrEmpty(explicitPrevious))
             {
-                PreviousInstallation previous = Previous(explicitPrevious, target);
-                seen.Add(previous.Directory); found.Add(previous);
+                string directory = IndependentPreviousPath(explicitPrevious, target);
+                seen.Add(directory);
+                try { found.Add(Previous(directory, target)); }
+                catch (Exception ex)
+                {
+                    if (result == null) throw;
+                    result.warnings.Add("Se conservó PDF Modder en " + directory + " porque no se pudo verificar para retirarlo. " + ex.Message);
+                }
             }
             try
             {
@@ -428,7 +441,9 @@ namespace PdfModderInstallation
                             using (RegistryKey key = root.OpenSubKey(name, false))
                             {
                                 if (key == null || !AppId.Equals(Convert.ToString(key.GetValue("PDFModderApplicationId", null)))) continue;
-                                PreviousInstallation previous = Previous(Convert.ToString(key.GetValue("InstallLocation", null)), target);
+                                string directory = Absolute(Convert.ToString(key.GetValue("InstallLocation", null)));
+                                if (seen.Contains(directory)) continue;
+                                PreviousInstallation previous = Previous(directory, target);
                                 if (!previous.Version.Equals(Convert.ToString(key.GetValue("DisplayVersion", null)), StringComparison.Ordinal)) continue;
                                 if (seen.Add(previous.Directory)) found.Add(previous);
                             }
@@ -464,7 +479,7 @@ namespace PdfModderInstallation
 
         internal static string DiscoverPrevious(string target)
         {
-            List<PreviousInstallation> previous = DiscoverPreviousInstallations(target, null);
+            List<PreviousInstallation> previous = DiscoverPreviousInstallations(target, null, null);
             return previous.Count == 0 ? null : previous[0].Directory;
         }
 
@@ -560,7 +575,7 @@ namespace PdfModderInstallation
                             string executable = process.MainModule == null ? null : process.MainModule.FileName;
                             if (executable == null || !SameLocation(executable, Path.Combine(previous.Directory, "PDFModder.exe"))) continue;
                             if (!process.CloseMainWindow() || !process.WaitForExit(30000))
-                                throw new IOException("Cierre la versión anterior de PDF Modder y vuelva a instalar. Sus cambios y su instalación se conservan.");
+                                throw new IOException("Cierre la versión anterior de PDF Modder para poder retirarla.");
                         }
                         catch (InvalidOperationException) { }
                     }
@@ -575,7 +590,7 @@ namespace PdfModderInstallation
                     if (executable == null || !SameLocation(executable, Path.Combine(previous.Directory, "PDFModder.exe")))
                         throw new IOException("El proceso anterior no corresponde a la instalación indicada. No se ha retirado nada.");
                     if (!process.WaitForExit(30000))
-                        throw new IOException("PDF Modder no se cerró en 30 segundos. Cierre la aplicación y vuelva a actualizar; la versión anterior se conserva.");
+                        throw new IOException("La versión anterior de PDF Modder seguía abierta tras 30 segundos.");
                 }
             }
             catch (ArgumentException) { /* The application has already closed. */ }
@@ -687,6 +702,19 @@ namespace PdfModderInstallation
                 foreach (PreviousInstallation previous in previousInstallations)
                 {
                     if (!visited.Add(previous.Directory)) continue;
+                    if (SameLocation(previous.Directory, options.PreviousDirectory))
+                    {
+                        try
+                        {
+                            progress(-1, "Esperando a que termine PDF Modder " + previous.Version + "…");
+                            WaitForPrevious(options, previous);
+                        }
+                        catch (Exception ex)
+                        {
+                            result.warnings.Add("La nueva versión está instalada. Se conservó PDF Modder " + previous.Version + ". " + ex.Message);
+                            continue;
+                        }
+                    }
                     int removed = result.removed_installations;
                     RetirePrevious(previous, installed, result, progress);
                     if (result.removed_installations > removed && result.backup != null && SameLocation(previous.Directory, DisplayPath(result.backup)))
@@ -1198,16 +1226,11 @@ namespace PdfModderInstallation
             var access = new FileAccessRetry(progress, 5000);
             try
             {
-                progress(-1, "Comprobando la carpeta de destino y las instalaciones anteriores…");
+                progress(-1, "Comprobando la carpeta de destino…");
                 string target = Extended(Absolute(options.Directory)); result.directory = DisplayPath(target);
                 ValidateDestination(target);
-                var previousInstallations = options.RemovePrevious ? DiscoverPreviousInstallations(result.directory, options.PreviousDirectory) : new List<PreviousInstallation>();
-                if (!String.IsNullOrEmpty(options.PreviousDirectory) && options.RemovePrevious)
-                {
-                    PreviousInstallation active = Previous(options.PreviousDirectory, result.directory);
-                    progress(-1, "Esperando a que termine PDF Modder " + active.Version + "…");
-                    WaitForPrevious(options, active);
-                }
+                if (!String.IsNullOrEmpty(options.PreviousDirectory))
+                    IndependentPreviousPath(options.PreviousDirectory, result.directory);
                 parent = Path.GetDirectoryName(target);
                 System.IO.Directory.CreateDirectory(parent);
                 NoLinks(parent);
@@ -1259,7 +1282,24 @@ namespace PdfModderInstallation
                 progress(-1, "Creando los accesos directos de PDF Modder…");
                 StartMenuShortcuts(installed, result);
                 if (options.Shortcut) Shortcut(installed, result);
-                CleanupPreviousInstallations(options, previousInstallations, installed, result, installationRegistered, associationsRegistered, progress);
+                if (options.RemovePrevious)
+                {
+                    if (installationRegistered && associationsRegistered)
+                    {
+                        try
+                        {
+                            progress(-1, "Comprobando las instalaciones anteriores para retirarlas…");
+                            var previousInstallations = DiscoverPreviousInstallations(installed, options.PreviousDirectory, result);
+                            CleanupPreviousInstallations(options, previousInstallations, installed, result, true, true, progress);
+                        }
+                        catch (Exception ex)
+                        {
+                            result.warnings.Add("La nueva versión está instalada. No se pudo completar la limpieza de versiones anteriores. " + ex.Message);
+                        }
+                    }
+                    else
+                        result.warnings.Add("Se conservaron las versiones anteriores porque no se completó el registro de la nueva instalación en Windows.");
+                }
                 if (options.Launch)
                 {
                     progress(-1, "Abriendo la nueva versión de PDF Modder…");
@@ -1332,8 +1372,7 @@ namespace PdfModderInstallation
         internal InstallerWindow(Options initial)
         {
             options = initial; pathBox.Text = options.Directory; shortcutCheck.Checked = options.Shortcut;
-            // Discovery can read/hash older installations; an automatic update
-            // must first show its window, then do this work inside Installer.Run.
+            // An automatic update checks previous installations after activating the new version.
             if (!options.Update && options.PreviousDirectory == null) options.PreviousDirectory = Installer.DiscoverPrevious(options.Directory);
             removePreviousCheck.Checked = options.RemovePrevious;
             launchCheck.Checked = options.Update ? options.Launch : options.PreviousDirectory != null;

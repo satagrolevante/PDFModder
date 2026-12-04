@@ -1,4 +1,4 @@
-# PDF Modder 3.0.28 (código fuente)
+# PDF Modder 3.0.29 (código fuente)
 
 Editor local para Windows 11 x64, en español: texto PDF real, imágenes y páginas.
 No necesita cuentas, nube, telemetría ni IA. No realiza OCR; conserva la herramienta

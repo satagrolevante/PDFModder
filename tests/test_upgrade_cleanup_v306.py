@@ -159,13 +159,13 @@ class UpgradeCleanupHarness {
             string leadingZero=Fixture(Path.Combine("known","leading zero"),"03.0.5",Id);
             string altered=Fixture(Path.Combine("known","altered uninstaller"),"3.0.5",Id); File.AppendAllText(Path.Combine(altered,"Desinstalar.exe"),"altered");
             string guessed=Path.Combine(known,"PDFModder-3.0.1"); Directory.CreateDirectory(guessed); File.WriteAllText(Path.Combine(guessed,"personal.pdf"),"keep");
-            object previous=Call("DiscoverPreviousInstallations",Current,explicitOld);
+            object previous=Call("DiscoverPreviousInstallations",Current,explicitOld,null);
             HashSet<string> locations=Locations(previous);
             Check(locations.SetEquals(new[]{latest,failed,orphan,backup,explicitOld}),"Discovery did not return exactly the five recognized older copies");
             Check((string)Call("DiscoverPrevious",Current)==latest,"Legacy discovery no longer selects highest version");
             Pass("all_registered_orphan_and_explicit_older_copies_are_discovered_and_deduplicated");
             Check(!locations.Contains(Current)&&!locations.Contains(newer)&&!locations.Contains(currentOther)&&!locations.Contains(foreign)&&!locations.Contains(wrongOwner)&&!locations.Contains(mismatch)&&!locations.Contains(partial)&&!locations.Contains(leadingZero)&&!locations.Contains(altered)&&!locations.Contains(guessed),"Unrecognized copy was selected");
-            try { Call("DiscoverPreviousInstallations",Current,Current); throw new Exception("Current target accepted as previous"); }
+            try { Call("DiscoverPreviousInstallations",Current,Current,null); throw new Exception("Current target accepted as previous"); }
             catch(TargetInvocationException ex) { Check(ex.InnerException is IOException,"Wrong same-target failure"); }
             Pass("current_newer_foreign_modified_and_ambiguous_copies_are_preserved");
             // Add a backup only after discovery, as happens when the destination is moved aside.
