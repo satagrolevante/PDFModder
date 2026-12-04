@@ -96,6 +96,50 @@ namespace PdfModderInstallation
         public string Directory, Version, UninstallerHash;
     }
 
+    internal sealed class FileAccessRetry
+    {
+        readonly Action<int, string> progress;
+        int remainingMilliseconds;
+
+        internal FileAccessRetry(Action<int, string> progress, int milliseconds)
+        {
+            this.progress = progress;
+            remainingMilliseconds = milliseconds;
+        }
+
+        internal T Run<T>(string operation, string path, Func<T> action)
+        {
+            int delay = 200;
+            while (true)
+            {
+                try { return action(); }
+                catch (Exception ex)
+                {
+                    if (!CanRetry(ex)) throw;
+                    if (remainingMilliseconds == 0)
+                        throw new IOException("Windows no permitió " + operation + ": " + path + ".\r\n" + ex.Message, ex);
+                    int wait = Math.Min(delay, remainingMilliseconds);
+                    progress(-1, "Esperando a que Windows permita " + operation + "…\r\n" + path);
+                    System.Threading.Thread.Sleep(wait);
+                    remainingMilliseconds -= wait;
+                    delay = Math.Min(delay * 2, 1000);
+                }
+            }
+        }
+
+        internal void Run(string operation, string path, Action action)
+        {
+            Run(operation, path, delegate { action(); return true; });
+        }
+
+        static bool CanRetry(Exception error)
+        {
+            // Access denied can also be temporary when a newly written executable is scanned.
+            uint code = unchecked((uint)error.HResult);
+            return code == 0x80070005 || code == 0x80070020 || code == 0x80070021;
+        }
+    }
+
     internal static class Installer
     {
         static Installer()
@@ -253,8 +297,14 @@ namespace PdfModderInstallation
 
         static string Hash(string path, Action<int> counted)
         {
+            return Hash(path, counted, null);
+        }
+
+        static string Hash(string path, Action<int> counted, FileAccessRetry access)
+        {
             using (var algorithm = SHA256.Create())
-            using (var stream = File.OpenRead(path))
+            using (var stream = access == null ? File.OpenRead(path) :
+                access.Run<FileStream>("abrir el archivo para comprobarlo", path, () => File.OpenRead(path)))
             {
                 if (counted == null)
                     return BitConverter.ToString(algorithm.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
@@ -1009,7 +1059,7 @@ namespace PdfModderInstallation
             }
         }
 
-        static void Extract(string staging, Action<int, string> progress, Result result)
+        static void Extract(string staging, Action<int, string> progress, Result result, FileAccessRetry access)
         {
             Dictionary<string, ExpectedFile> expected = Manifest();
             // Both copying and the independent SHA-256 read of the written files
@@ -1044,7 +1094,8 @@ namespace PdfModderInstallation
                         NoLinks(destination);
                         System.IO.Directory.CreateDirectory(Path.GetDirectoryName(destination));
                         using (Stream input = entry.Open())
-                        using (var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                        using (var output = access.Run<FileStream>("crear el archivo", destination,
+                            () => new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None)))
                         {
                             byte[] buffer = new byte[131072]; int read; long count = 0;
                             while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
@@ -1057,7 +1108,7 @@ namespace PdfModderInstallation
                             if (count != file.Size) throw new IOException("Archivo incompleto: " + entry.FullName);
                             output.Flush(true);
                         }
-                        if (!Hash(destination, delegate(int read) { verifiedBytes += read; reportBytes(false); }).Equals(file.Hash, StringComparison.Ordinal))
+                        if (!Hash(destination, delegate(int read) { verifiedBytes += read; reportBytes(false); }, access).Equals(file.Hash, StringComparison.Ordinal))
                             throw new IOException("La comprobación SHA-256 ha fallado: " + file.Relative + ". No se ha instalado el paquete.");
                         result.files++;
                         reportBytes(false);
@@ -1139,6 +1190,7 @@ namespace PdfModderInstallation
         {
             var result = new Result(); var watch = Stopwatch.StartNew();
             string staging = null, parent = null;
+            var access = new FileAccessRetry(progress, 5000);
             try
             {
                 progress(-1, "Comprobando la carpeta de destino y las instalaciones anteriores…");
@@ -1157,7 +1209,7 @@ namespace PdfModderInstallation
                 staging = Path.Combine(parent, ".pdfmodder-stage-" + Guid.NewGuid().ToString("N"));
                 System.IO.Directory.CreateDirectory(staging);
                 progress(-1, "Comprobando el inventario del paquete…");
-                Extract(staging, progress, result);
+                Extract(staging, progress, result, access);
                 progress(-1, "Validando la instalación y su inventario de archivos…");
                 WriteFileManifest(staging);
                 string marker = new JavaScriptSerializer().Serialize(new { application_id = AppId, version = "1.7.0", installer_revision = InstallerRevision,
@@ -1169,11 +1221,22 @@ namespace PdfModderInstallation
                 ValidateDestination(target);
                 if (System.IO.Directory.Exists(target))
                 {
-                    result.backup = target + ".copia-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N").Substring(0, 8);
-                    if (!Inside(result.backup, parent)) throw new IOException("Ruta de copia inválida.");
-                    System.IO.Directory.Move(target, result.backup);
+                    string backup = target + ".copia-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                    if (!Inside(backup, parent)) throw new IOException("Ruta de copia inválida.");
+                    access.Run("mover la instalación existente a su copia", target, delegate {
+                        ValidateDestination(target);
+                        System.IO.Directory.Move(target, backup);
+                    });
+                    result.backup = backup;
                 }
-                try { System.IO.Directory.Move(staging, target); staging = null; }
+                try
+                {
+                    access.Run("activar la instalación comprobada", staging, delegate {
+                        NoLinks(staging);
+                        System.IO.Directory.Move(staging, target);
+                    });
+                    staging = null;
+                }
                 catch
                 {
                     if (result.backup != null && !System.IO.Directory.Exists(target))
@@ -1208,7 +1271,11 @@ namespace PdfModderInstallation
                         string full = Path.GetFullPath(staging);
                         if (parent == null || !Inside(full, parent) || !Path.GetFileName(full).StartsWith(".pdfmodder-stage-", StringComparison.Ordinal))
                             throw new IOException("Ruta temporal inesperada.");
-                        CheckTree(full); System.IO.Directory.Delete(full, true);
+                        new FileAccessRetry(progress, 2000).Run("limpiar la carpeta temporal", full, delegate {
+                            if (!System.IO.Directory.Exists(full)) return;
+                            CheckTree(full);
+                            System.IO.Directory.Delete(full, true);
+                        });
                     }
                     catch (Exception ex) { result.warnings.Add("Se conservó la carpeta temporal " + staging + ": " + ex.Message); }
                 }
@@ -1245,6 +1312,7 @@ namespace PdfModderInstallation
         readonly CheckBox removePreviousCheck = new CheckBox { Text = "Retirar versiones e instaladores anteriores tras instalar correctamente", Checked = true, AutoSize = true, Name = "removePreviousVersion" };
         readonly Button installButton = new Button { Text = "Instalar", AutoSize = true, Name = "installButton" };
         readonly Button closeButton = new Button { Text = "Cancelar", AutoSize = true, Name = "closeButton" };
+        readonly Button reportButton = new Button { Text = "Abrir informe", AutoSize = true, Name = "openReportButton", Visible = false };
         readonly Button browseButton = new Button { Text = "Elegir…", AutoSize = true };
         readonly ProgressBar progress = new ProgressBar { Dock = DockStyle.Fill, Name = "installationProgress" };
         readonly TextBox status = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, BorderStyle = BorderStyle.None,
@@ -1280,11 +1348,13 @@ namespace PdfModderInstallation
             layout.Controls.Add(removePreviousCheck, 0, 6);
             layout.Controls.Add(progress, 0, 7); layout.Controls.Add(status, 0, 8);
             var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.RightToLeft };
-            buttons.Controls.Add(closeButton); buttons.Controls.Add(installButton); layout.Controls.Add(buttons, 0, 9);
+            buttons.Controls.Add(closeButton); buttons.Controls.Add(installButton); buttons.Controls.Add(reportButton);
+            layout.Controls.Add(buttons, 0, 9);
             Controls.Add(layout); AcceptButton = installButton; CancelButton = closeButton;
             status.Text = options.PreviousDirectory == null ? "Tus PDF y preferencias se conservan. No se ha detectado una instalación anterior reconocida." :
                 "Copia anterior: " + options.PreviousDirectory + "\r\nSe retirarán todas las versiones e instaladores anteriores verificados después de instalar correctamente; se conservan sus PDF y archivos modificados.";
             closeButton.Click += delegate { Close(); };
+            reportButton.Click += ShowReport;
             successCloseTimer.Tick += delegate { successCloseTimer.Stop(); Close(); };
             Disposed += delegate { successCloseTimer.Dispose(); };
             FormClosing += delegate(object sender, FormClosingEventArgs e) { if (busy || automaticPending) e.Cancel = true; };
@@ -1325,11 +1395,29 @@ namespace PdfModderInstallation
             status.Text = message;
         }
 
+        void ShowReport(object sender, EventArgs e)
+        {
+            try
+            {
+                string report = Installer.Absolute(options.Report);
+                Installer.NoLinks(report);
+                if (!File.Exists(report)) throw new FileNotFoundException("El archivo del informe ya no está disponible.");
+                var open = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "notepad.exe"),
+                    "\"" + report + "\"") { UseShellExecute = false };
+                using (Process.Start(open)) { }
+            }
+            catch (Exception ex)
+            {
+                status.AppendText("\r\nNo se pudo abrir el informe. " + ex.Message);
+            }
+        }
+
         void StartInstall(object sender, EventArgs e)
         {
             if (busy) return;
             options.Directory = pathBox.Text; options.Shortcut = shortcutCheck.Checked; options.Launch = launchCheck.Checked;
             options.RemovePrevious = removePreviousCheck.Checked;
+            reportButton.Visible = false;
             busy = true; pathBox.Enabled = browseButton.Enabled = shortcutCheck.Enabled = launchCheck.Enabled = removePreviousCheck.Enabled = installButton.Enabled = closeButton.Enabled = false;
             ControlBox = false; progress.Value = 0; progress.Style = ProgressBarStyle.Marquee; progress.MarqueeAnimationSpeed = 30;
             status.ForeColor = SystemColors.ControlText; status.Text = options.Update ? "Preparando la actualización…" : "Preparando la instalación…";
@@ -1369,7 +1457,11 @@ namespace PdfModderInstallation
                     }
                     if (result != null && result.warnings.Count > 0) status.Text += "\r\n" + String.Join("\r\n", result.warnings);
                 }
-                if (options.Report != null && args.Error == null) status.Text += "\r\nInforme: " + options.Report;
+                if (options.Report != null && args.Error == null)
+                {
+                    status.Text += "\r\nInforme: " + options.Report;
+                    reportButton.Visible = ExitCode != 0;
+                }
                 if (ExitCode == 0) ShowSuccessfulCompletion();
                 worker.Dispose();
             };

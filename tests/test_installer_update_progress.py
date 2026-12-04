@@ -58,7 +58,8 @@ class InstallerProgressHarness {
             Check(observed.Count == 0 || percent >= observed[observed.Count - 1], "Measured progress moved backwards");
             observed.Add(percent); finalMessage = message;
         };
-        typeof(Installer).GetMethod("Extract", Static).Invoke(null, new object[] { directory, progress, result });
+        var retry = new FileAccessRetry(progress, 5000);
+        typeof(Installer).GetMethod("Extract", Static).Invoke(null, new object[] { directory, progress, result, retry });
         Check(result.files == 9 && observed.Count >= 2 && observed[0] == 0 && observed[observed.Count - 1] == 99,
             "Payload files or bounded byte progress missing");
         Check(finalMessage.Contains("9 de 9") && finalMessage.Contains("MiB") && finalMessage.Contains("SHA-256"),
@@ -72,6 +73,47 @@ class InstallerProgressHarness {
         string actual = (string)method.Invoke(null, new object[] { path, measured });
         Check(actual == expected && count == new FileInfo(path).Length && chunks > 1,
             "Disk hash or byte telemetry changed");
+    }
+    static void CheckFileAccessRetry(string path, string expected) {
+        int waits = 0;
+        using (var locked = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None)) {
+            var retry = new FileAccessRetry(delegate(int percent, string message) {
+                Check(percent < 0 && message.Contains("comprobarlo") && message.Contains(path), "Retry phase missing");
+                waits++;
+                locked.Dispose();
+            }, 200);
+            MethodInfo hash = typeof(Installer).GetMethod("Hash", Static, null,
+                new[] { typeof(string), typeof(Action<int>), typeof(FileAccessRetry) }, null);
+            string digest = (string)hash.Invoke(null, new object[] { path, null, retry });
+            Check(digest == expected && waits == 1, "Released file was not checked after the wait");
+        }
+        int attempts = 0;
+        using (var locked = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None)) {
+            var retry = new FileAccessRetry(delegate { }, 200);
+            try {
+                using (retry.Run<FileStream>("comprobar el archivo", path, delegate {
+                    attempts++;
+                    return File.OpenRead(path);
+                })) { }
+                throw new Exception("A persistent lock did not fail");
+            } catch (IOException ex) {
+                Check(attempts == 2 && ex.Message.Contains(path) && ex.InnerException is IOException,
+                    "A persistent lock did not preserve the path and diagnostic");
+            }
+        }
+        attempts = 0;
+        var denied = new FileAccessRetry(delegate { }, 200);
+        denied.Run("crear el archivo", path, delegate {
+            if (++attempts == 1) throw new UnauthorizedAccessException("Temporary access denial");
+        });
+        Check(attempts == 2, "Temporary access denied was not retried");
+        var unrelated = new FileAccessRetry(delegate { throw new Exception("Non-access failure was retried"); }, 200);
+        try {
+            unrelated.Run("comprobar el archivo", path, delegate { throw new IOException("Checksum mismatch"); });
+            throw new Exception("A checksum failure was ignored");
+        } catch (IOException ex) {
+            Check(ex.Message == "Checksum mismatch", "Checksum failure was replaced");
+        }
     }
     static void RenderProgress() {
         using (var form = new InstallerWindow(new Options { Update = true, Launch = false })) {
@@ -120,6 +162,7 @@ class InstallerProgressHarness {
                     var data = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(File.ReadAllText(report, Encoding.UTF8));
                     Check(data.ContainsKey("ok") && !(bool)data["ok"] && data.ContainsKey("error"), "Final failure report missing");
                     Check(Control<TextBox>(form, "installationStatus").Text.Contains(report), "Report location not shown");
+                    Check(Control<Button>(form, "openReportButton").Visible, "Open report was unavailable after failure");
                     completed = true;
                 } catch (Exception ex) { failure = ex; if (!close.Enabled) return; }
                 timer.Stop(); form.Close();
@@ -177,6 +220,7 @@ class InstallerProgressHarness {
             if (args[0] == "options") OptionsContract();
             else if (args[0] == "extract") ExtractPayload(args[1]);
             else if (args[0] == "hash") HashWrittenBytes(args[1], args[2]);
+            else if (args[0] == "retry-file") CheckFileAccessRetry(args[1], args[2]);
             else if (args[0] == "render") { Application.EnableVisualStyles(); RenderProgress(); }
             else if (args[0] == "complete") { Application.EnableVisualStyles(); CompletionWindow(true); }
             else if (args[0] == "failure-view") { Application.EnableVisualStyles(); CompletionWindow(false); }
@@ -258,6 +302,14 @@ def test_copy_and_disk_sha256_report_actual_bytes_below_final_completion(install
         assert (destination / name).read_bytes() == content
     data = payload['PDFModder.exe']
     run_harness(installer_harness, 'hash', destination / 'PDFModder.exe', hashlib.sha256(data).hexdigest())
+
+
+def test_locked_uninstaller_is_retried_and_then_verified(installer_harness, tmp_path):
+    executable = tmp_path / 'Desinstalar.exe'
+    content = b'Installer payload used to test a real Windows sharing violation'
+    executable.write_bytes(content)
+    run_harness(installer_harness, 'retry-file', executable, hashlib.sha256(content).hexdigest())
+    assert executable.read_bytes() == content
 
 
 def test_meter_handles_indeterminate_phases_without_fake_completion(installer_harness):
