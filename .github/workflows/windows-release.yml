@@ -67,13 +67,14 @@ jobs:
           "version=$releaseVersion" >> $env:GITHUB_OUTPUT
       - name: Instalar dependencias fijadas
         run: ./scripts/install.ps1 -Development -PythonExe (Get-Command python).Source
-      - name: Comprobar apertura, impresión y recorrido GUI
+      - name: Comprobar fuentes, apertura, impresión y recorrido GUI
         timeout-minutes: 10
         env:
           PYTEST_ADDOPTS: '-vv -o faulthandler_timeout=60'
           PYTHONUNBUFFERED: '1'
         run: >-
           .venv/Scripts/python.exe scripts/release_v300.py --source-only --headless-qa --tests
+          tests/test_font_choice_v321.py
           tests/test_progressive_opening_v300.py
           tests/test_shell_print_v320.py
           tests/test_print_dialog_v314.py
@@ -140,7 +141,7 @@ jobs:
   publish:
     if: >-
       (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main')
-      || (github.event_name == 'push' && github.ref == 'refs/heads/version-3.0.29-publicacion')
+      || (github.event_name == 'push' && github.ref == 'refs/heads/version-3.0.30-publicacion')
     needs: build
     runs-on: windows-2022
     permissions:

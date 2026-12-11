@@ -661,10 +661,6 @@ class Session:
         catalog=getattr(self,'_rich_catalog',None)
         if catalog is None:
             catalog=self.resolver.catalog()
-            for entry in catalog:
-                if entry.get('source')=='Base14':
-                    face=self.resolver.resolve_explicit(entry['name'],'')
-                    entry['buffer']=bytes(face.font.buffer)
             self._rich_catalog=catalog
         payload['catalog']=catalog
         payload.update(page=page,ids=ids)

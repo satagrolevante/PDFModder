@@ -601,6 +601,7 @@ def _shape_line(chars, direction=None, tab_stops=None, tab_interval=36):
 def _prepare(doc, request, resolver):
     from .richtext import _finite, _paragraph
     from .engine import validate_rgb
+    from .font_choice_v321 import FontChoiceRequired
     chars, faces, runs = [], {}, []
     index = 0
     for run_index, run in enumerate(request.runs):
@@ -613,15 +614,16 @@ def _prepare(doc, request, resolver):
         try:
             face = _face(doc, request.page, run, printable, resolver)
         except FontError as exc:
-            from .font_choice_v321 import FontChoiceRequired
             raise FontChoiceRequired(str(exc),run,printable) from exc
         key = sha256(bytes(face.buffer or face.font.buffer)).hexdigest()
         try:
             with TTFont(BytesIO(bytes(face.buffer or face.font.buffer))) as program:
                 if 'glyf' not in program:
-                    raise EditError('Esta composición requiere contornos TrueType TTF/OTF. Elige una fuente completa con esos contornos; CFF conserva la edición simple.')
+                    raise FontChoiceRequired('Esta composición requiere contornos TrueType TTF u OTF.',
+                                             run, printable)
         except TTLibError as exc:
-            raise EditError('Elige una fuente TTF/OTF completa para usar composición avanzada; el recurso original no es OpenType verificable.') from exc
+            raise FontChoiceRequired('La composición avanzada requiere una fuente OpenType verificable.',
+                                     run, printable) from exc
         faces[key] = face
         size = _finite(run.get('size', 12), 'Tamaño de letra', 1, 300)
         color = tuple(run.get('color') or (0., 0., 0.))

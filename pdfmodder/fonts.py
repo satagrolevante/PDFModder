@@ -7,6 +7,7 @@ Las restricciones OS/2 se respetan; no se modifican ni se eliminan permisos.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -87,6 +88,13 @@ _BASE14_ALIASES = {**BASE14, **{alias: alias for alias in BASE14.values()}}
 _SUBSET = re.compile(r"^[A-Z]{6}\+")
 _PDF_ESCAPE = re.compile(r"#([0-9A-Fa-f]{2})")
 _PERMISSIONS_URL = "https://learn.microsoft.com/en-us/typography/opentype/spec/os2#fstype"
+
+
+@lru_cache(maxsize=len(BASE14))
+def standard_font_preview(name: str) -> bytes | None:
+    """Provide Qt with the same standard font program used by the PDF engine."""
+    alias = BASE14.get(name)
+    return bytes(pymupdf.Font(alias).buffer) if alias else None
 
 
 def normalized_name(name: str) -> str:

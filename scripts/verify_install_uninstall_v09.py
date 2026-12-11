@@ -5,7 +5,9 @@ previa. La prueba registra temporalmente la copia y la retira mediante su
 propio desinstalador. Ejecuta el editor con documentos de prueba, sin modificar
 documentos existentes.
 """
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import _winapi
 import hashlib
 import json
 import msvcrt
@@ -55,6 +57,44 @@ def readable_file(path):
     # Python launcher does not opt into the system's long-path policy.
     resolved = Path(path).resolve()
     return Path('\\\\?\\' + str(resolved)) if os.name == 'nt' else resolved
+
+
+def run_with_locked_install_directory(args, base, target):
+    """Keep the directory containing the extracted files open through activation."""
+    file_list_directory = 0x0001
+    delete_access = 0x00010000
+    backup_semantics = 0x02000000
+    share_read_write = 0x3
+    share_all = 0x7
+
+    def open_directory(path, access, share):
+        return _winapi.CreateFile(str(readable_file(path)), access, share, _winapi.NULL,
+                                  _winapi.OPEN_EXISTING, backup_semantics, _winapi.NULL)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        installer = pool.submit(run, args, base)
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            for directory in (target, *target.parent.glob('.pdfmodder-stage-*')):
+                if not (directory / 'Desinstalar.exe').is_file():
+                    continue
+                handle = open_directory(directory, file_list_directory, share_read_write)
+                try:
+                    assert not (directory / '.pdfmodder-files.tsv').exists(), 'El bloqueo llegó después de la extracción'
+                    try:
+                        delete_handle = open_directory(directory, delete_access, share_all)
+                    except OSError as error:
+                        assert error.winerror == 32, error
+                    else:
+                        _winapi.CloseHandle(delete_handle)
+                        raise AssertionError('La prueba no pudo impedir el cambio de nombre de la carpeta')
+                    return installer.result()
+                finally:
+                    _winapi.CloseHandle(handle)
+            if installer.done():
+                raise AssertionError(f'El instalador terminó antes del bloqueo: {installer.result()}')
+            time.sleep(0.02)
+        raise TimeoutError('No se pudo mantener abierta la carpeta mientras el instalador extraía archivos')
 
 
 def main(suites=None):
@@ -112,8 +152,9 @@ def main(suites=None):
                     pass
                 else:
                     raise AssertionError('La prueba no pudo bloquear el desinstalador anterior.')
-                result = run([INSTALLER, '--silent', '--update', '--previous-dir', previous, '--dir', target,
-                              '--no-shortcut', '--no-launch', '--report', install_report], base)
+                result = run_with_locked_install_directory(
+                    [INSTALLER, '--silent', '--update', '--previous-dir', previous, '--dir', target,
+                     '--no-shortcut', '--no-launch', '--report', install_report], base, target)
             finally:
                 msvcrt.locking(locked.fileno(), msvcrt.LK_UNLCK, len(old_bytes))
         assert result.returncode == 0, (result.returncode, result.stderr)
@@ -122,6 +163,9 @@ def main(suites=None):
         assert len(installed['warnings']) == 1 and str(previous) in installed['warnings'][0], installed
         assert {path.name: path.read_bytes() for path in previous.iterdir()} == old_snapshot
         report['tests'].append({'name': 'actualiza_aunque_el_desinstalador_anterior_este_bloqueado', 'passed': True})
+        assert not (target / '.pdfmodder-installation.pending').exists()
+        assert (target / '.pdfmodder-installation.json').is_file()
+        report['tests'].append({'name': 'activa_la_instalacion_con_la_carpeta_bloqueada', 'passed': True})
         assert (target / 'PDFModder.exe').is_file() and (target / 'Desinstalar.exe').is_file()
         assert (target / 'PDFModderShellActions.exe').is_file()
         for path, (label, clsid) in shell_verbs.items():

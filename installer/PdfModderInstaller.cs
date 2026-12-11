@@ -149,6 +149,7 @@ namespace PdfModderInstallation
             AppContext.SetSwitch("Switch.System.IO.BlockLongPaths", false);
         }
         const string Marker = ".pdfmodder-installation.json";
+        const string PendingMarker = ".pdfmodder-installation.pending";
         const string FileManifest = ".pdfmodder-files.tsv";
         const string AppId = "PDFModder.Windows.PerUser";
         const string Version = "1.7.0";
@@ -238,6 +239,44 @@ namespace PdfModderInstallation
             }
         }
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        static extern bool CreateDirectoryW(string path, IntPtr securityAttributes);
+
+        internal static string ReserveFreshDestination(string requested, out bool fresh)
+        {
+            NoLinks(requested);
+            string target = requested;
+            if (System.IO.Directory.Exists(requested) && !File.Exists(Path.Combine(requested, Marker))
+                && File.Exists(Path.Combine(requested, PendingMarker)))
+            {
+                // An interrupted install can still have files open. A retry in
+                // a new folder leaves those files and any user documents in place.
+                target += "-" + Guid.NewGuid().ToString("N");
+            }
+            if (!CreateDirectoryW(target, IntPtr.Zero))
+            {
+                const int alreadyExists = 183;
+                int error = Marshal.GetLastWin32Error();
+                if (error != alreadyExists || !System.IO.Directory.Exists(target)
+                    || !String.Equals(target, requested, StringComparison.OrdinalIgnoreCase))
+                    throw new Win32Exception(error, "Windows no permitió reservar la carpeta " + DisplayPath(target) + ".");
+                ValidateDestination(target);
+                fresh = false;
+                return target;
+            }
+            try
+            {
+                using (new FileStream(Path.Combine(target, PendingMarker), FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+            }
+            catch
+            {
+                try { System.IO.Directory.Delete(target, false); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                throw;
+            }
+            fresh = true;
+            return target;
+        }
+
         static void ValidateDestination(string target)
         {
             NoLinks(target);
@@ -324,7 +363,7 @@ namespace PdfModderInstallation
                 throw new IOException("La comprobación SHA-256 ha fallado: " + expected.Relative + ". No se ha instalado el paquete.");
         }
 
-        static void WriteFileManifest(string staging)
+        static void WriteFileManifest(string directory)
         {
             Dictionary<string, ExpectedFile> expected = Manifest();
             var names = new List<string>(expected.Keys);
@@ -338,7 +377,34 @@ namespace PdfModderInstallation
                     .Append(file.Size.ToString(CultureInfo.InvariantCulture)).Append('\t')
                     .Append(relative).Append('\n');
             }
-            File.WriteAllText(Path.Combine(staging, FileManifest), content.ToString(), new UTF8Encoding(false));
+            WriteInstallMetadata(Path.Combine(directory, FileManifest), FileMode.CreateNew, content.ToString());
+        }
+
+        static void WriteInstallMetadata(string path, FileMode mode, string text)
+        {
+            NoLinks(path);
+            byte[] content = Encoding.UTF8.GetBytes(text);
+            using (var stream = new FileStream(path, mode, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(content, 0, content.Length);
+                stream.Flush(true);
+            }
+        }
+
+        static void PreparePayload(string directory, bool fresh, Action<int, string> progress, Result result, FileAccessRetry access)
+        {
+            progress(-1, "Comprobando el inventario del paquete…");
+            Extract(directory, progress, result, access);
+            progress(-1, "Validando la instalación y su inventario de archivos…");
+            WriteFileManifest(directory);
+            CheckTree(directory);
+            string marker = new JavaScriptSerializer().Serialize(new { application_id = AppId, version = Version,
+                installer_revision = InstallerRevision, installed_utc = DateTime.UtcNow.ToString("o"), verified_files = result.files });
+            string pending = Path.Combine(directory, PendingMarker), final = Path.Combine(directory, Marker);
+            WriteInstallMetadata(pending, fresh ? FileMode.Truncate : FileMode.CreateNew, marker);
+            // Publish only the small marker. Open handles on the directory or
+            // on executables in it need not allow a directory rename.
+            access.Run("publicar el marcador de instalación", final, () => File.Move(pending, final));
         }
 
         static string Quoted(string value)
@@ -1221,57 +1287,79 @@ namespace PdfModderInstallation
         // copy/verification bytes. The UI reaches 100 only after the final report.
         internal static Result Run(Options options, Action<int, string> progress)
         {
+            string mutexName;
+            using (var user = System.Security.Principal.WindowsIdentity.GetCurrent())
+                mutexName = @"Local\PDFModder.Install." + user.User.Value;
+            using (var gate = new System.Threading.Mutex(false, mutexName))
+            {
+                try
+                {
+                    if (!gate.WaitOne(0)) return new Result { error = "Ya hay una instalación de PDF Modder en curso." };
+                }
+                catch (System.Threading.AbandonedMutexException) { /* The abandoned mutex is now ours. */ }
+                try { return Install(options, progress); }
+                finally { gate.ReleaseMutex(); }
+            }
+        }
+
+        static Result Install(Options options, Action<int, string> progress)
+        {
             var result = new Result(); var watch = Stopwatch.StartNew();
-            string staging = null, parent = null;
+            string staging = null, parent = null, incomplete = null;
             var access = new FileAccessRetry(progress, 5000);
             try
             {
                 progress(-1, "Comprobando la carpeta de destino…");
                 string target = Extended(Absolute(options.Directory)); result.directory = DisplayPath(target);
-                ValidateDestination(target);
+                NoLinks(target);
                 if (!String.IsNullOrEmpty(options.PreviousDirectory))
                     IndependentPreviousPath(options.PreviousDirectory, result.directory);
                 parent = Path.GetDirectoryName(target);
                 System.IO.Directory.CreateDirectory(parent);
                 NoLinks(parent);
-                staging = Path.Combine(parent, ".pdfmodder-stage-" + Guid.NewGuid().ToString("N"));
-                System.IO.Directory.CreateDirectory(staging);
-                progress(-1, "Comprobando el inventario del paquete…");
-                Extract(staging, progress, result, access);
-                progress(-1, "Validando la instalación y su inventario de archivos…");
-                WriteFileManifest(staging);
-                string marker = new JavaScriptSerializer().Serialize(new { application_id = AppId, version = "1.7.0", installer_revision = InstallerRevision,
-                    installed_utc = DateTime.UtcNow.ToString("o"), verified_files = result.files });
-                File.WriteAllText(Path.Combine(staging, Marker), marker, new UTF8Encoding(false));
-                CheckTree(staging);
-                // Recheck immediately before moving; only a recognized installation can be backed up.
-                progress(-1, "Activando la instalación comprobada y conservando la copia anterior…");
-                ValidateDestination(target);
-                if (System.IO.Directory.Exists(target))
+                bool fresh;
+                target = ReserveFreshDestination(target, out fresh);
+                result.directory = DisplayPath(target);
+                if (fresh)
                 {
-                    string backup = target + ".copia-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N").Substring(0, 8);
-                    if (!Inside(backup, parent)) throw new IOException("Ruta de copia inválida.");
-                    access.Run("mover la instalación existente a su copia", target, delegate {
-                        ValidateDestination(target);
-                        System.IO.Directory.Move(target, backup);
-                    });
-                    result.backup = backup;
+                    incomplete = target;
+                    PreparePayload(target, true, progress, result, access);
+                    incomplete = null;
                 }
-                try
+                else
                 {
-                    var activation = new FileAccessRetry(progress, 30000);
-                    activation.Run("activar la instalación comprobada", staging, delegate {
-                        NoLinks(staging);
-                        NoLinks(target);
-                        System.IO.Directory.Move(staging, target);
-                    });
-                    staging = null;
-                }
-                catch
-                {
-                    if (result.backup != null && !System.IO.Directory.Exists(target))
-                    { CheckTree(result.backup); System.IO.Directory.Move(result.backup, target); result.backup = null; }
-                    throw;
+                    staging = Path.Combine(parent, ".pdfmodder-stage-" + Guid.NewGuid().ToString("N"));
+                    System.IO.Directory.CreateDirectory(staging);
+                    PreparePayload(staging, false, progress, result, access);
+                    // Recheck immediately before moving; only a recognized installation can be backed up.
+                    progress(-1, "Activando la instalación comprobada y conservando la copia anterior…");
+                    ValidateDestination(target);
+                    if (System.IO.Directory.Exists(target))
+                    {
+                        string backup = target + ".copia-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                        if (!Inside(backup, parent)) throw new IOException("Ruta de copia inválida.");
+                        access.Run("mover la instalación existente a su copia", target, delegate {
+                            ValidateDestination(target);
+                            System.IO.Directory.Move(target, backup);
+                        });
+                        result.backup = backup;
+                    }
+                    try
+                    {
+                        var activation = new FileAccessRetry(progress, 30000);
+                        activation.Run("activar la instalación comprobada", staging, delegate {
+                            NoLinks(staging);
+                            NoLinks(target);
+                            System.IO.Directory.Move(staging, target);
+                        });
+                        staging = null;
+                    }
+                    catch
+                    {
+                        if (result.backup != null && !System.IO.Directory.Exists(target))
+                        { CheckTree(result.backup); System.IO.Directory.Move(result.backup, target); result.backup = null; }
+                        throw;
+                    }
                 }
                 result.ok = true;
                 string installed = DisplayPath(target);
@@ -1310,6 +1398,8 @@ namespace PdfModderInstallation
             catch (Exception ex) { result.ok = false; result.error = ex.Message; result.diagnostic = ex.ToString(); }
             finally
             {
+                if (incomplete != null)
+                    result.warnings.Add("La instalación incompleta se conservó en " + DisplayPath(incomplete) + ". Puedes volver a ejecutar el instalador.");
                 if (staging != null && System.IO.Directory.Exists(staging))
                 {
                     progress(-1, "Limpiando los archivos temporales de la instalación…");

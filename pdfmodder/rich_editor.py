@@ -21,10 +21,19 @@ PARAGRAPH_PROPERTY = int(QTextFormat.UserProperty) + 92
 _FONT_CACHE = {}
 
 
+def _preview_face_key(entry):
+    xref = entry.get('font_xref')
+    return (entry.get('font_name') or entry.get('name'), xref,
+            None if xref else entry.get('font_file') or entry.get('path'))
+
+
 def register_face(entry):
     """Register supplied bytes/path, never resolve a face merely by family."""
     data = entry.get('buffer') or entry.get('font_buffer')
     path = entry.get('path') or entry.get('font_file')
+    if not data and not path and not entry.get('font_xref'):
+        from .fonts import standard_font_preview
+        data = standard_font_preview(entry.get('font_name') or entry.get('name'))
     key = sha256(bytes(data)).hexdigest() if data else str(path or '')
     if not key:
         return None
@@ -32,8 +41,11 @@ def register_face(entry):
         number = (QFontDatabase.addApplicationFontFromData(QByteArray(bytes(data)))
                   if data else QFontDatabase.addApplicationFont(path))
         families = QFontDatabase.applicationFontFamilies(number) if number >= 0 else []
-        _FONT_CACHE[key] = (number, families)
-    number, families = _FONT_CACHE[key]
+        # A file may become available after the user installs or imports it.
+        if data or families:
+            _FONT_CACHE[key] = (number, families)
+    else:
+        number, families = _FONT_CACHE[key]
     if not families:
         return None
     metadata = entry.get('metadata') or {}
@@ -175,7 +187,7 @@ class PageEditor(QTextEdit):
                 name = entry.get('font_name') or entry.get('name')
                 face = register_face(entry)
                 if face:
-                    self._faces[(name, entry.get('font_xref'))] = face
+                    self._faces[_preview_face_key(entry)] = face
                 else:
                     missing.append(name)
             self.clear()
@@ -211,7 +223,7 @@ class PageEditor(QTextEdit):
         char = QTextCharFormat()
         char.setProperty(STYLE_PROPERTY, style)
         name = style.get('font_name')
-        key = (name, style.get('font_xref'))
+        key = _preview_face_key(style)
         face = self._faces.get(key)
         if style.get('font_axes') and style.get('font_file'):
             # Freeze the same coordinates used by the worker instead of asking
@@ -245,8 +257,8 @@ class PageEditor(QTextEdit):
                 except (ValueError, OSError, RuntimeError):
                     self._missing_fonts.add(str(name or 'sin identificar'))
         if face is None and not style.get('font_xref'):
-            entry = next((e for e in self._catalog if e.get('name') == name), None)
-            face = register_face(entry) if entry else None
+            entry = next((e for e in self._catalog if _preview_face_key(e) == key), style)
+            face = register_face(entry)
             if face:
                 self._faces[key] = face
         if face:
@@ -336,15 +348,32 @@ class PageEditor(QTextEdit):
         self.toolbar.sync_cursor()
         self.setFocus()
 
+    def _chosen_font_style(self, entry):
+        key = _preview_face_key(entry)
+        if all(_preview_face_key(item) != key for item in self._catalog):
+            self._catalog.append(dict(entry))
+            self.toolbar.set_catalog(self._catalog)
+        return dict(font_name=entry['name'], font_file=entry.get('path') or entry.get('font_file'),
+                    font_xref=None, font_resource=None, font_axes=deepcopy(entry.get('font_axes') or {}))
+
+    def _show_font_preview_status(self, style):
+        name, _, path = _preview_face_key(style)
+        axes = style.get('font_axes')
+        key = (name, path, tuple(sorted(axes.items()))) if path and axes else _preview_face_key(style)
+        self.font_warning = (f'Usa «Ver PDF real» para revisar la apariencia de «{name}».'
+                             if key not in self._faces else '')
+        self.notice.emit(self.font_warning)
+
     def change_face(self, entry):
+        if not entry or not self.rich_mode or self.isReadOnly():
+            return False
         if entry.get('editable') is False:
             self.notice.emit(entry.get('status') or 'La fuente no permite edición.'); return False
-        face = self._faces.get((entry.get('name'), None)) or register_face(entry)
-        if not face:
-            self.notice.emit('No se puede cargar la variante exacta para mostrarla. Elige una fuente TTF/OTF disponible.'); return False
-        self._faces[(entry['name'], None)] = face
-        self.merge_style(font_name=entry['name'], font_file=entry.get('path') or entry.get('font_file'),
-                         font_xref=None, font_resource=None, font_axes=deepcopy(entry.get('font_axes') or {}))
+        # Qt is only the input surface. The worker renders and validates the
+        # requested face in the actual PDF, even if Qt cannot load its program.
+        style = self._chosen_font_style(entry)
+        self.merge_style(**style)
+        self._show_font_preview_status(style)
         return True
 
     def replace_unavailable_face_v321(self, source_style, entry):
@@ -352,11 +381,6 @@ class PageEditor(QTextEdit):
         from .font_choice_v321 import face_identity
         if not self.rich_mode or self.isReadOnly():
             return False
-        face = register_face(entry)
-        if not face:
-            self.notice.emit('No se puede mostrar la fuente elegida. Elige otra fuente TTF/OTF.')
-            return False
-        self._faces[(entry['name'], None)] = face
         spans = []
         block = self.document().begin()
         while block.isValid():
@@ -370,17 +394,14 @@ class PageEditor(QTextEdit):
             block = block.next()
         if not spans:
             return False
-        if not any(e.get('name') == entry['name'] and e.get('path') == entry.get('path') for e in self._catalog):
-            self._catalog.append(dict(entry))
-            self.toolbar.set_catalog(self._catalog)
+        font_style = self._chosen_font_style(entry)
         saved = self.textCursor()
         self._loading = True
         try:
             cursor = QTextCursor(self.document())
             cursor.beginEditBlock()
             for start, length, style in spans:
-                style.update(font_name=entry['name'], font_file=entry.get('path') or entry.get('font_file'),
-                             font_xref=None, font_resource=None, font_axes=deepcopy(entry.get('font_axes') or {}))
+                style.update(font_style)
                 cursor.setPosition(start)
                 cursor.setPosition(start+length, QTextCursor.KeepAnchor)
                 cursor.setCharFormat(self.format_for(style))
@@ -391,6 +412,7 @@ class PageEditor(QTextEdit):
         self._on_changed()
         self.toolbar.sync_cursor()
         self.setFocus()
+        self._show_font_preview_status(font_style)
         return True
 
     def merge_paragraph(self, **values):
@@ -684,17 +706,21 @@ class EditorToolbar(QFrame):
             self.editor.change_face(entry)
 
     def toggle_variant(self, key):
+        from .font_choice_v321 import DOWNLOAD_FONT_HELP
         style = self.editor.current_style()
         current = next((e for e in self.editor._catalog if e.get('name') == style.get('font_name')), None)
         if not current:
-            self.editor.notice.emit('La variante original no está disponible en el catálogo. Elige una fuente exacta.'); return
+            self.editor.notice.emit(f'Falta la variante «{style.get("font_name") or "original"}». {DOWNLOAD_FONT_HELP}')
+            return
         bold, italic = bool(current.get('bold')), bool(current.get('italic'))
         bold, italic = (not bold, italic) if key == 'bold' else (bold, not italic)
         match = next((e for e in self.editor._catalog if e.get('family') == current.get('family')
                       and bool(e.get('bold')) == bold and bool(e.get('italic')) == italic and e.get('editable') is not False), None)
         if not match:
-            self.editor.notice.emit('Falta la variante ' + ('negrita cursiva' if bold and italic else 'negrita' if bold else 'cursiva' if italic else 'regular') + ' de ' + str(current.get('family')))
-            self.sync_cursor(); return
+            variant = 'negrita cursiva' if bold and italic else 'negrita' if bold else 'cursiva' if italic else 'regular'
+            self.editor.notice.emit(f'Falta la variante {variant} de «{current.get("family")}». {DOWNLOAD_FONT_HELP}')
+            self.sync_cursor()
+            return
         self.editor.change_face(match)
 
     def _color(self):

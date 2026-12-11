@@ -1,14 +1,16 @@
 """Explicit replacement of an unavailable face; the draft remains uncommitted."""
 from pathlib import Path
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog,
                                QLabel, QPushButton, QVBoxLayout)
 
+from .font_choice_v321 import DOWNLOAD_FONT_HELP
 from .fonts import FontError, FontResolver, normalized_name
 
 
 class FontChoiceDialog(QDialog):
-    def __init__(self, source_name, text, catalog, parent=None):
+    def __init__(self, source_name, text, catalog, parent=None, *, for_selection=False):
         super().__init__(parent)
         self.setWindowTitle('Elegir fuente compatible')
         self.setMinimumWidth(440)
@@ -16,10 +18,9 @@ class FontChoiceDialog(QDialog):
         self.entry = None
         self.resolver = FontResolver()
         layout = QVBoxLayout(self)
-        message = QLabel(f'La fuente «{source_name}» no permite escribir este texto.\n'
-                         'Elige otra fuente o importa su versión completa. Se aplicará '
-                         'solo a los fragmentos del borrador que usan esa fuente. '
-                         'El aspecto puede cambiar; podrás revisar el PDF antes de aceptar.')
+        message = QLabel('Elige una fuente o importa un archivo TTF u OTF. Podrás revisar la vista del PDF.'
+                         if for_selection else f'La fuente «{source_name}» no se pudo aplicar.\n{DOWNLOAD_FONT_HELP}')
+        message.setTextFormat(Qt.PlainText)
         message.setWordWrap(True)
         layout.addWidget(message)
         self.fonts = QComboBox()
@@ -36,6 +37,7 @@ class FontChoiceDialog(QDialog):
         self.import_button.clicked.connect(self.import_font)
         layout.addWidget(self.import_button)
         self.status = QLabel()
+        self.status.setTextFormat(Qt.PlainText)
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -55,7 +57,10 @@ class FontChoiceDialog(QDialog):
             return
         try:
             entry = self._verified_entry({'name':Path(path).stem, 'path':path})
-            entry['name'] = entry['metadata'].get('postscript_name') or entry['name']
+            metadata = entry['metadata']
+            entry['name'] = metadata.get('postscript_name') or entry['name']
+            entry.update({key: metadata[key] for key in ('family', 'variant', 'bold', 'italic', 'font_axes')
+                          if key in metadata})
         except (FontError, OSError, ValueError) as error:
             self.status.setText(str(error))
             return

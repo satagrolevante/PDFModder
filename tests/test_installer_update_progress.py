@@ -135,6 +135,27 @@ class InstallerProgressHarness {
             Check(ex.Message == "Checksum mismatch", "Checksum failure was replaced");
         }
     }
+    static void ReserveDestinations(string target) {
+        const string pending = ".pdfmodder-installation.pending", marker = ".pdfmodder-installation.json";
+        bool fresh;
+        string first = Installer.ReserveFreshDestination(target, out fresh);
+        Check(fresh && first == target && File.Exists(Path.Combine(first, pending)), "Initial reservation failed");
+        string document = Path.Combine(first, "personal.pdf");
+        File.WriteAllText(document, "Keep this document");
+        string second = Installer.ReserveFreshDestination(target, out fresh);
+        Check(fresh && first != second && Path.GetDirectoryName(second) == Path.GetDirectoryName(first),
+            "The retry reused the incomplete installation");
+        Check(File.Exists(Path.Combine(second, pending)) && !File.Exists(Path.Combine(second, marker)),
+            "The retry was incorrectly marked complete");
+        Check(File.ReadAllText(document) == "Keep this document", "A retry modified the previous directory");
+
+        File.WriteAllText(Path.Combine(second, marker),
+            new JavaScriptSerializer().Serialize(new { application_id = "PDFModder.Windows.PerUser" }));
+        File.Delete(Path.Combine(second, pending));
+        Check(Installer.ReserveFreshDestination(second, out fresh) == second && !fresh,
+            "A recognized installation could not be selected for repair");
+    }
+
     static void RenderProgress() {
         using (var form = new InstallerWindow(new Options { Update = true, Launch = false })) {
             var meter = Control<ProgressBar>(form, "installationProgress");
@@ -241,6 +262,7 @@ class InstallerProgressHarness {
             else if (args[0] == "extract") ExtractPayload(args[1]);
             else if (args[0] == "verify-open-file") VerifyWhileExclusivelyOpen(args[1], args[2], args[3]);
             else if (args[0] == "retry-file") CheckFileAccessRetry(args[1], args[2]);
+            else if (args[0] == "reserve") ReserveDestinations(args[1]);
             else if (args[0] == "render") { Application.EnableVisualStyles(); RenderProgress(); }
             else if (args[0] == "complete") { Application.EnableVisualStyles(); CompletionWindow(true); }
             else if (args[0] == "failure-view") { Application.EnableVisualStyles(); CompletionWindow(false); }
@@ -341,6 +363,10 @@ def test_locked_uninstaller_is_retried_and_then_verified(installer_harness, tmp_
 
 def test_meter_handles_indeterminate_phases_without_fake_completion(installer_harness):
     run_harness(installer_harness, 'render')
+
+
+def test_retry_reserves_a_new_location_and_preserves_partial_installation(installer_harness, tmp_path):
+    run_harness(installer_harness, 'reserve', tmp_path / 'PDF Modder versión nueva')
 
 
 def test_success_confirmation_closes_window_automatically_without_user_input(installer_harness):

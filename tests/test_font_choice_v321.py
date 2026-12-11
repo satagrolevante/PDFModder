@@ -103,6 +103,7 @@ def test_gui_worker_font_choice_preview_accept_save_and_undo(qtbot, window, tmp_
     editor.accept_draft()
     qtbot.waitUntil(lambda:window.font_choice_button_v321.isVisible() and not window.busy,timeout=20000)
     assert window.state['history_index'] == 0 and path.read_bytes() == data
+    assert 'Descarga la variante completa' in editor.toolbar.status.text()
     before = editor.payload()
     monkeypatch.setattr(window, '_exec_edit_dialog', lambda dialog:QDialog.Rejected)
     window._choose_compatible_font_v321()
@@ -127,3 +128,82 @@ def test_gui_worker_font_choice_preview_accept_save_and_undo(qtbot, window, tmp_
     window.history('undo'); idle(qtbot,window)
     assert ''.join(g.text for g in window.model.glyphs) == 'SANDIANEIGHBOR'
     assert path.read_bytes() == data
+
+
+def test_helvetica_from_format_menu_uses_real_pdf_when_qt_cannot_load_it(qtbot, window, tmp_path, monkeypatch):
+    from pdfmodder import rich_editor
+
+    original_register = rich_editor.register_face
+
+    def without_helvetica(entry):
+        if (entry.get('name') or entry.get('font_name')) == 'Helvetica':
+            return None
+        return original_register(entry)
+
+    monkeypatch.setattr(rich_editor, 'register_face', without_helvetica)
+    source = partial_document(tmp_path)
+    path = tmp_path / 'choose-helvetica.pdf'
+    path.write_bytes(source)
+    window.open_document(path)
+    idle(qtbot, window)
+    select(window, 'SANDIA')
+    window.start_edit()
+    editor = window.canvas.editor
+    qtbot.waitUntil(editor.isVisible, timeout=15000)
+    editor.selectAll()
+    window._populate_fonts_v308()
+    choice = next(action for action in window.font_menu_v308.actions() if action.text() == 'Helvetica')
+    with qtbot.waitSignal(window.operation_finished, timeout=20000,
+                         check_params_cb=lambda command, result: command == 'rich_preview') as preview:
+        choice.trigger()
+    assert preview.args[1]['report']['verified']
+    assert not window.font_choice_button_v321.isVisible()
+    assert 'Ver PDF real' in editor.toolbar.status.text()
+    assert editor.payload()['runs'][0]['font_name'] == 'Helvetica'
+    assert window.state['history_index'] == 0
+
+    editor.accept_draft()
+    qtbot.waitUntil(lambda: window.state['history_index'] == 1 and not window.busy, timeout=20000)
+    output = tmp_path / 'helvetica-output.pdf'
+    window.save_as(output)
+    idle(qtbot, window)
+    with fitz.open(output) as saved:
+        spans = [span for block in saved[0].get_text('dict')['blocks']
+                 for line in block.get('lines', ()) for span in line['spans']]
+    assert any(span['font'] == 'Helvetica' and span['text'] == 'SANDIA' for span in spans)
+    assert trace(output.read_bytes()) == 'SANDIANEIGHBOR'
+    assert path.read_bytes() == source
+
+
+def test_missing_selected_face_offers_download_and_import_without_applying(qtbot, window, tmp_path, monkeypatch):
+    data = partial_document(tmp_path)
+    path = tmp_path / 'missing-font.pdf'
+    path.write_bytes(data)
+    window.open_document(path)
+    idle(qtbot, window)
+    select(window, 'SANDIA')
+    window.start_edit()
+    editor = window.canvas.editor
+    qtbot.waitUntil(editor.isVisible, timeout=15000)
+    editor.selectAll()
+    assert editor.change_face({'name': 'FuenteAusente', 'path': str(tmp_path / 'missing.ttf')})
+    qtbot.waitUntil(lambda: window.font_choice_button_v321.isVisible() and not window.busy, timeout=20000)
+    assert 'FuenteAusente' in editor.toolbar.status.text()
+    assert 'Descarga' in window.rich_result_message.text()
+    assert editor.toPlainText() == 'SANDIA' and window.state['history_index'] == 0
+
+    monkeypatch.setattr('pdfmodder.font_choice_ui_v321.QFileDialog.getOpenFileName',
+                        lambda *args: (bundled_face()['path'], 'Fuentes (*.ttf *.otf)'))
+
+    def import_font(dialog):
+        dialog.import_font()
+        dialog.accept()
+        return dialog.result()
+
+    monkeypatch.setattr(window, '_exec_edit_dialog', import_font)
+    with qtbot.waitSignal(window.operation_finished, timeout=20000,
+                         check_params_cb=lambda command, result: command == 'rich_preview') as preview:
+        window.choose_font_action_v308.trigger()
+    assert preview.args[1]['report']['verified']
+    assert editor.payload()['runs'][0]['font_name'] == 'LiberationSans'
+    assert window.state['history_index'] == 0 and path.read_bytes() == data

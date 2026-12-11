@@ -52,6 +52,8 @@ class MenusUiV308Mixin:
         self.font_menu_v308.setObjectName('fontMenuV308')
         self._font_group_v308 = QActionGroup(self.font_menu_v308)
         self.font_menu_v308.aboutToShow.connect(self._populate_fonts_v308)
+        self.choose_font_action_v308 = self._menu_action_v308('Elegir o importar fuente…', self.choose_rich_font)
+        self.format_menu_v308.addAction(self.choose_font_action_v308)
         self.font_size_action_v308 = self._menu_action_v308('Tamaño de fuente…', self._choose_font_size_v308)
         self.format_menu_v308.addAction(self.font_size_action_v308)
         style_menu = self.format_menu_v308.addMenu('Estilo')
@@ -140,7 +142,7 @@ class MenusUiV308Mixin:
         set_ui_enabled_v310(self, self.font_inspector_action_v308, ui_enabled_v310(self, self.font_button) and not locked)
         active = self._rich_format_ready_v308()
         set_ui_enabled_v310(self, self.font_menu_v308, active)
-        for action in (self.font_size_action_v308, self.text_color_action_v308,
+        for action in (self.choose_font_action_v308, self.font_size_action_v308, self.text_color_action_v308,
                        self.paragraph_action_v308, self.typography_action_v308,
                        *self.style_actions_v308.values(), *self.alignment_actions_v308.values()):
             set_ui_enabled_v310(self, action, active)

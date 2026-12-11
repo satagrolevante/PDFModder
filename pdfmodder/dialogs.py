@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
 )
 
 from .model import mm, pt
+from .font_choice_v321 import DOWNLOAD_FONT_HELP
 
 
 class FontPicker(QWidget):
@@ -118,7 +119,7 @@ class FontPicker(QWidget):
             self._variant_changed()
             return
         style = 'negrita cursiva' if all(desired) else 'negrita' if desired[0] else 'cursiva' if desired[1] else 'regular'
-        self._error = f"Falta la variante {style} para «{self.family_box.currentText()}». Elige una variante disponible o importa el archivo exacto."
+        self._error = f"Falta la variante {style} de «{self.family_box.currentText()}». {DOWNLOAD_FONT_HELP}"
         self.status_label.setText(self._error)
         entry = self._current or {}
         with QSignalBlocker(self.bold_box), QSignalBlocker(self.italic_box):

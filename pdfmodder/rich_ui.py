@@ -4,11 +4,17 @@ Every preview starts at the immutable history snapshot. Late results are
 discarded by generation; accepting uses validation of the exact latest draft.
 """
 from copy import deepcopy
+from unicodedata import normalize
 from PySide6.QtCore import Qt,QTimer,QRect
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QComboBox,QLabel,QGroupBox,QVBoxLayout,QPushButton,QDialog
 from .model import union,transform_rect,pt
 from .auto_layout_v316 import automatic_area_enabled_v316
+from .font_choice_v321 import DOWNLOAD_FONT_HELP, face_identity
+
+
+def _font_check_text(text):
+    return normalize('NFC', ''.join(c for c in text if c not in '\n\r\u2028\u2029\t\u200c\u200d'))
 
 
 class RichEditing:
@@ -33,6 +39,8 @@ class RichEditing:
         layout=QVBoxLayout(self.rich_result)
         self.rich_result_image=QLabel();self.rich_result_image.setAlignment(Qt.AlignCenter)
         self.rich_result_message=QLabel('Escribe para generar la vista del PDF.');self.rich_result_message.setWordWrap(True)
+        self.rich_result_message.setTextFormat(Qt.PlainText)
+        self.rich_result_message.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(self.rich_result_image);layout.addWidget(self.rich_result_message)
         self.font_choice_button_v321=QPushButton('Elegir fuente compatible…')
         self.font_choice_button_v321.setObjectName('chooseCompatibleFontV321')
@@ -185,11 +193,10 @@ class RichEditing:
     def _reconstruct_block_v322(self):
         if not self._rich_active or self._rich_accept_pending or self.busy:return
         from .font_choice_ui_v321 import FontChoiceDialog
-        from .font_choice_v321 import face_identity
         editor=self.canvas.editor;payload=editor.payload()
         generation,serial=self._rich_generation,self._rich_serial
         text=''.join(r.get('text','') for r in payload['runs'])
-        printable=''.join(c for c in text if c not in '\r\n\u2028\t')
+        printable=_font_check_text(text)
         source=payload['runs'][0] if payload['runs'] else editor.current_style()
         dialog=FontChoiceDialog(source.get('font_name') or 'original',printable,editor._catalog,self)
         dialog.setWindowTitle('Reconstruir el bloque con una fuente completa')
@@ -207,21 +214,34 @@ class RichEditing:
     def _offer_font_choice_v321(self,error):
         if not self._rich_active:return
         self._font_choice_v321=(error,self._rich_generation,self._rich_serial)
-        self.rich_result_message.setText('La fuente «'+(error.source_style.get('font_name') or 'original')
-            +'» no permite escribir este texto. Elige una fuente compatible o importa su versión completa. '
-            'El borrador se conserva y podrás revisar el resultado antes de aplicarlo.')
+        name = error.source_style.get('font_name') or 'original'
+        message = f'El motor PDF no pudo aplicar «{name}». {error}\n{DOWNLOAD_FONT_HELP}'
+        self.rich_result_message.setText(message)
+        self.canvas.editor.notice.emit(message)
         self.font_choice_button_v321.show()
+
+    def choose_rich_font(self):
+        editor = self.canvas.editor
+        if not self._rich_active or editor.isReadOnly() or self._rich_accept_pending:
+            return
+        from .font_choice_ui_v321 import FontChoiceDialog
+        generation, serial = self._rich_generation, self._rich_serial
+        name = editor.current_style().get('font_name') or 'original'
+        text = _font_check_text(editor.textCursor().selectedText())
+        dialog = FontChoiceDialog(name, text, editor._catalog, self, for_selection=True)
+        if self._exec_edit_dialog(dialog) == QDialog.Accepted and (
+                generation, serial) == (self._rich_generation, self._rich_serial):
+            editor.change_face(dialog.entry)
 
     def _choose_compatible_font_v321(self):
         offer=self._font_choice_v321
         if not offer or not self._rich_active or self._rich_accept_pending or self.busy:return
         error,generation,serial=offer
-        from .font_choice_v321 import face_identity
         from .font_choice_ui_v321 import FontChoiceDialog
         editor=self.canvas.editor
         text=''.join(r['text'] for r in editor.payload()['runs']
                      if face_identity(r)==face_identity(error.source_style))
-        text=''.join(c for c in text if c not in '\n\r\u2028\t\u200c\u200d')
+        text=_font_check_text(text)
         if not text:return
         dialog=FontChoiceDialog(error.source_style.get('font_name') or 'original',text,editor._catalog,self)
         result=self._exec_edit_dialog(dialog) if hasattr(self,'_exec_edit_dialog') else dialog.exec()
